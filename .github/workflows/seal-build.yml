@@ -1,0 +1,80 @@
+# Build and test commons-io on the toolchain of its release era.
+# Upstream (Apache Commons IO 2.0.1, built from SVN) ships no CI config; this
+# mirrors the commons-parent 15 way of building a component on an older JDK:
+# Maven runs on JDK 8, while the `java-1.6` profile of commons-parent forks
+# javac and the surefire test JVMs onto a JDK 6 (JAVA_1_6_HOME).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.3.9
+      ZULU6_DIST: zulu6.22.0.3-jdk6.0.119-linux_x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (runs Maven)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache JDK 6 and Maven
+        id: toolcache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tools/${{ env.ZULU6_DIST }}
+            ~/tools/apache-maven-${{ env.MAVEN_VERSION }}
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ env.ZULU6_DIST }}-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install JDK 6 (compiles and runs the tests) and Maven
+        if: steps.toolcache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/tools
+          curl -fsSL "https://cdn.azul.com/zulu/bin/${ZULU6_DIST}.tar.gz" | tar -xz -C ~/tools
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~/tools
+
+      - name: Show toolchain
+        run: |
+          echo "JAVA_1_6_HOME=$HOME/tools/${ZULU6_DIST}" >> "$GITHUB_ENV"
+          echo "$HOME/tools/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+          "$HOME/tools/${ZULU6_DIST}/bin/java" -version
+          "$HOME/tools/apache-maven-${MAVEN_VERSION}/bin/mvn" -version
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -V -Pjava-1.6 -DJAVA_1_6_HOME="$JAVA_1_6_HOME" \
+              -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false clean package
+          else
+            mvn -B -V -Pjava-1.6 -DJAVA_1_6_HOME="$JAVA_1_6_HOME" clean package
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(target/surefire-reports/*.txt)
+          if [ ${#files[@]} -eq 0 ]; then echo "No surefire reports found"; exit 0; fi
+          grep -h "Tests run:" "${files[@]}" | awk -F'[:,]' '
+            { run+=$2; fail+=$4; err+=$6; skip+=$8 }
+            END { printf "TEST SUMMARY: %d test classes, tests run: %d, passed: %d, failures: %d, errors: %d, skipped: %d\n", NR, run, run-fail-err-skip, fail, err, skip }'
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jar
+          path: target/commons-io-2.0.1.jar
+          if-no-files-found: error
